@@ -134,18 +134,18 @@ https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/observability-conf
 ## Cleanup
 
 ```bash
-# Stop running processes and remove local files (logs, venv, node_modules)
+# Deletes all AWS resources AND removes local files (one command does everything)
 ./cleanup.sh
-
-# Also delete AWS resources (guardrail, memory, runtime, ECR repo)
-./cleanup.sh --aws
 ```
 
 ## AWS Permissions Required
 
-Your AWS profile needs the managed policy **`AmazonBedrockAgentCoreFullAccess`**, or equivalent permissions for:
-- `bedrock:InvokeModel` (model calls)
-- `bedrock-agentcore:*` (runtime, memory, code interpreter)
-- `bedrock:CreateGuardrail` / `ApplyGuardrail` (guardrails)
-- `ecr:*` (container image push for runtime deployment)
-- `iam:PassRole` (for the runtime execution role)
+Your AWS profile needs the following managed policies attached:
+
+| Policy | Purpose |
+|--------|---------|
+| `BedrockAgentCoreFullAccess` | Runtime, Memory, Code Interpreter |
+| `AmazonBedrockFullAccess` | Model invocation, Guardrails |
+| `AmazonEC2ContainerRegistryFullAccess` | Push Docker images to ECR |
+| `IAMFullAccess` | Create the runtime execution role (only needed on first deploy) |
+

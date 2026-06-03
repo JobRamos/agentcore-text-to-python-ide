@@ -37,8 +37,8 @@ ECR_URI       = f"{ACCOUNT_ID}.dkr.ecr.{REGION}.amazonaws.com/{ECR_REPO_NAME}"
 IMAGE_URI     = f"{ECR_URI}:{IMAGE_TAG}"
 ENDPOINT_NAME = "DEFAULT"
 
-# Reuse an existing SDK-created execution role (already has the right trust + policies)
-EXECUTION_ROLE_ARN = f"arn:aws:iam::{ACCOUNT_ID}:role/AmazonBedrockAgentCoreSDKRuntime-{REGION}-1fbb3df52b"
+EXECUTION_ROLE_NAME = "AgentCoreTextToPythonIDERole"
+EXECUTION_ROLE_ARN = f"arn:aws:iam::{ACCOUNT_ID}:role/{EXECUTION_ROLE_NAME}"
 
 # Memory ID — read from memory_info.json if available
 _memory_info_path = os.path.join(os.path.dirname(__file__), "memory_info.json")
@@ -62,6 +62,62 @@ def run(cmd: list[str], **kwargs):
     print(f"  $ {' '.join(cmd)}")
     result = subprocess.run(cmd, check=True, **kwargs)
     return result
+
+
+def ensure_execution_role(iam_client):
+    """Create the AgentCore runtime execution role if it doesn't exist, and ensure all policies are attached."""
+    role_exists = False
+    try:
+        iam_client.get_role(RoleName=EXECUTION_ROLE_NAME)
+        role_exists = True
+        print(f"✅ Execution role already exists: {EXECUTION_ROLE_NAME}")
+    except ClientError as e:
+        if e.response["Error"]["Code"] != "NoSuchEntity":
+            raise
+
+    if not role_exists:
+        print(f"🔧 Creating execution role: {EXECUTION_ROLE_NAME}...")
+
+        trust_policy = json.dumps({
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Effect": "Allow",
+                    "Principal": {
+                        "Service": "bedrock-agentcore.amazonaws.com"
+                    },
+                    "Action": "sts:AssumeRole"
+                }
+            ]
+        })
+
+        iam_client.create_role(
+            RoleName=EXECUTION_ROLE_NAME,
+            AssumeRolePolicyDocument=trust_policy,
+            Description="Execution role for AgentCore Text-to-Python IDE runtime"
+        )
+
+    # Always ensure all required policies are attached
+    required_policies = [
+        "arn:aws:iam::aws:policy/AmazonBedrockFullAccess",
+        "arn:aws:iam::aws:policy/BedrockAgentCoreFullAccess",
+        "arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly",
+    ]
+
+    attached = iam_client.list_attached_role_policies(RoleName=EXECUTION_ROLE_NAME)
+    attached_arns = {p["PolicyArn"] for p in attached.get("AttachedPolicies", [])}
+
+    for policy_arn in required_policies:
+        if policy_arn not in attached_arns:
+            iam_client.attach_role_policy(RoleName=EXECUTION_ROLE_NAME, PolicyArn=policy_arn)
+            print(f"   Attached: {policy_arn.split('/')[-1]}")
+
+    if not role_exists:
+        import time
+        print("   Waiting 10s for IAM propagation...")
+        time.sleep(10)
+
+    print(f"✅ Execution role ready with all required permissions")
 
 
 def ensure_ecr_repo(ecr_client):
@@ -268,6 +324,10 @@ def main():
     print(f"   Region  : {REGION}")
     print(f"   Image   : {IMAGE_URI}")
     print(f"   Role    : {EXECUTION_ROLE_ARN}")
+
+    # Ensure the execution role exists (creates it if not)
+    iam_client = session.client("iam")
+    ensure_execution_role(iam_client)
 
     if not args.skip_build:
         ensure_ecr_repo(ecr_client)

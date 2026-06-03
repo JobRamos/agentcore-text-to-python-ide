@@ -135,9 +135,6 @@ def _save(guardrail_id, version):
     with open(INFO_FILE, "w") as f:
         json.dump(info, f, indent=2)
     print(f"📝 Saved to {INFO_FILE}")
-    print(f"\nAdd these to your .env:")
-    print(f"   BEDROCK_GUARDRAIL_ID={guardrail_id}")
-    print(f"   BEDROCK_GUARDRAIL_VERSION={version}")
 
 
 if __name__ == "__main__":

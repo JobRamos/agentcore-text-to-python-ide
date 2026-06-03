@@ -7,6 +7,7 @@ difference — it still talks to localhost:8000 as before.
 """
 
 import json
+import logging
 import os
 import urllib.parse
 
@@ -14,6 +15,8 @@ import boto3
 import requests
 from botocore.auth import SigV4Auth
 from botocore.awsrequest import AWSRequest
+
+logger = logging.getLogger(__name__)
 
 RUNTIME_ARN      = os.getenv("AGENTCORE_RUNTIME_ARN", "")
 RUNTIME_ENDPOINT = os.getenv("AGENTCORE_RUNTIME_ENDPOINT", "DEFAULT")
@@ -48,15 +51,21 @@ def _invoke(payload: dict) -> dict:
     )
     SigV4Auth(credentials, "bedrock-agentcore", REGION).add_auth(aws_request)
 
-    resp = requests.post(
-        url,
-        data=body,
-        headers=dict(aws_request.headers),
-        verify=False,   # macOS cert workaround — safe for internal AWS calls
-        timeout=120
-    )
-    resp.raise_for_status()
-    return resp.json()
+    try:
+        resp = requests.post(
+            url,
+            data=body,
+            headers=dict(aws_request.headers),
+            timeout=90
+        )
+        resp.raise_for_status()
+        return resp.json()
+    except requests.exceptions.Timeout:
+        logger.warning("Runtime proxy timed out after 90s")
+        raise Exception("Code execution timed out. The code may contain infinite loops or be waiting for input that cannot be provided.")
+    except requests.exceptions.RequestException as e:
+        logger.warning("Runtime proxy request failed: %s", e)
+        raise
 
 
 def generate_code(prompt: str, session_id: str, actor_id: str = None) -> dict:

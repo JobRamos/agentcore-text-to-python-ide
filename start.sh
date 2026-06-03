@@ -135,6 +135,33 @@ print(f\"   Region: {os.getenv('AWS_REGION', 'us-east-1')}\")
     fi
     echo "✅ AWS credentials verified"
 
+    # 0. Ensure IAM execution role exists (needed by both Memory and Runtime)
+    echo ""
+    echo "🔧 Ensuring IAM execution role exists..."
+    python -c "
+import boto3, json, os
+session = boto3.Session(profile_name=os.getenv('AWS_PROFILE', 'default'), region_name=os.getenv('AWS_REGION', 'us-east-1'))
+iam = session.client('iam')
+role_name = 'AgentCoreTextToPythonIDERole'
+try:
+    iam.get_role(RoleName=role_name)
+    print(f'✅ Role exists: {role_name}')
+except iam.exceptions.NoSuchEntityException:
+    print(f'🔧 Creating role: {role_name}...')
+    trust = json.dumps({'Version':'2012-10-17','Statement':[{'Effect':'Allow','Principal':{'Service':'bedrock-agentcore.amazonaws.com'},'Action':'sts:AssumeRole'}]})
+    iam.create_role(RoleName=role_name, AssumeRolePolicyDocument=trust, Description='Execution role for AgentCore Text-to-Python IDE')
+    for p in ['arn:aws:iam::aws:policy/AmazonBedrockFullAccess','arn:aws:iam::aws:policy/BedrockAgentCoreFullAccess','arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly']:
+        iam.attach_role_policy(RoleName=role_name, PolicyArn=p)
+    import time; time.sleep(10)
+    print(f'✅ Role created: {role_name}')
+# Ensure all policies are attached
+attached = {p['PolicyArn'] for p in iam.list_attached_role_policies(RoleName=role_name).get('AttachedPolicies',[])}
+for p in ['arn:aws:iam::aws:policy/AmazonBedrockFullAccess','arn:aws:iam::aws:policy/BedrockAgentCoreFullAccess','arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly']:
+    if p not in attached:
+        iam.attach_role_policy(RoleName=role_name, PolicyArn=p)
+        print(f'   Attached: {p.split(\"/\")[-1]}')
+"
+
     # 1. Create Guardrail (if not already created)
     if [ ! -f "guardrail_info.json" ]; then
         echo ""

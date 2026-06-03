@@ -38,12 +38,14 @@ def wait_for_active(cp, memory_id, label="Memory"):
     print(f"⏳ Waiting for {label} to become ACTIVE...")
     for _ in range(60):
         resp = cp.get_memory(memoryId=memory_id)
-        status = resp["memory"]["status"]
+        # Handle both {"memory": {"status": ...}} and {"status": ...} formats
+        mem = resp.get("memory", resp)
+        status = mem.get("status", "UNKNOWN")
         print(f"   Status: {status}")
         if status == "ACTIVE":
             return
         if status == "FAILED":
-            print(f"❌ {label} failed: {resp['memory'].get('failureReason')}")
+            print(f"❌ {label} failed: {mem.get('failureReason')}")
             sys.exit(1)
         time.sleep(10)
     print(f"❌ Timed out waiting for {label}")
@@ -67,7 +69,7 @@ def create():
     resp = cp.create_memory(
         name=MEMORY_NAME,
         description="Persistent memory for Text-to-Python IDE — stores code generation and execution history",
-        memoryExecutionRoleArn=f"arn:aws:iam::{boto3.client('sts').get_caller_identity()['Account']}:role/AmazonBedrockAgentCoreSDKRuntime-{REGION}-1fbb3df52b",
+        memoryExecutionRoleArn=f"arn:aws:iam::{boto3.client('sts').get_caller_identity()['Account']}:role/AgentCoreTextToPythonIDERole",
         eventExpiryDuration=90,   # days
         memoryStrategies=[
             {
@@ -87,7 +89,20 @@ def create():
         ]
     )
 
-    memory_id = resp["memoryId"]
+    # Response key may vary by SDK version
+    memory_id = resp.get("memoryId") or resp.get("memory", {}).get("memoryId") or resp.get("id", "")
+    if not memory_id:
+        # Try to find it from list
+        print(f"   Response keys: {list(resp.keys())}")
+        existing = cp.list_memories().get("memories", [])
+        for m in existing:
+            mid = m.get("memoryId") or m.get("id", "")
+            if MEMORY_NAME in mid or m.get("name") == MEMORY_NAME:
+                memory_id = mid
+                break
+    if not memory_id:
+        print(f"❌ Could not determine memory ID from response: {resp}")
+        sys.exit(1)
     print(f"✅ Memory created: {memory_id}")
     wait_for_active(cp, memory_id)
     _save(memory_id)
@@ -115,8 +130,6 @@ def _save(memory_id):
     with open(INFO_FILE, "w") as f:
         json.dump(info, f, indent=2)
     print(f"📝 Saved to {INFO_FILE}")
-    print(f"\nAdd this to your .env:")
-    print(f"   AGENTCORE_MEMORY_ID={memory_id}")
 
 
 if __name__ == "__main__":

@@ -15,8 +15,9 @@ import time
 from functools import lru_cache
 import logging
 
-# Load environment variables
-load_dotenv()
+# Load environment variables from project root .env
+_dotenv_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
+load_dotenv(_dotenv_path)
 
 logger = logging.getLogger(__name__)
 
@@ -246,9 +247,11 @@ def create_session_manager(session_id: str, actor_id: str, agent_type: str = "de
         return _session_managers[cache_key]
 
     try:
+        # Each agent type gets its own session in memory (AgentCore enforces one agent per session)
+        scoped_session_id = f"{session_id}-{agent_type}"
         config = AgentCoreMemoryConfig(
             memory_id=MEMORY_ID,
-            session_id=session_id,
+            session_id=scoped_session_id,
             actor_id=actor_id,
             retrieval_config={
                 f"ide/{actor_id}/knowledge/": RetrievalConfig(
@@ -259,7 +262,7 @@ def create_session_manager(session_id: str, actor_id: str, agent_type: str = "de
         )
         sm = AgentCoreMemorySessionManager(agentcore_memory_config=config, region_name=aws_region)
         _session_managers[cache_key] = sm
-        logger.info("✅ Created AgentCoreMemorySessionManager for actor=%s session=%s", actor_id, session_id)
+        logger.info("✅ Created AgentCoreMemorySessionManager for actor=%s session=%s", actor_id, scoped_session_id)
         return sm
     except Exception as e:
         logger.warning("⚠️  Failed to create AgentCoreMemorySessionManager: %s", e)
@@ -845,10 +848,6 @@ def _build_guardrail_kwargs() -> dict:
             "guardrail_id": guardrail_id,
             "guardrail_version": guardrail_version,
             "guardrail_trace": "enabled",
-            "guardrail_redact_input": True,
-            "guardrail_redact_input_message": "Request blocked by content safety guardrail. Please rephrase your request to focus on Python programming.",
-            "guardrail_redact_output": True,
-            "guardrail_redact_output_message": "Response blocked by content safety guardrail. The generated content was flagged as potentially inappropriate.",
         }
     print("⚠️  No guardrail configured — running without content safety filtering")
     return {}
@@ -931,16 +930,15 @@ def setup_aws_credentials():
     return result
 
 def _get_generator_system_prompt(model_id: str) -> str:
-    return f"""You are a Python-ONLY code generator powered by {model_id}.
+    return f"""You are a Python code generator powered by {model_id}.
 
-STRICT RULES:
-- You MUST ONLY generate Python code. NEVER generate code in any other language.
-- If the user asks for code in JavaScript, Java, C, C++, Go, Ruby, Rust, TypeScript, PHP, or ANY other language, REFUSE and say: "I can only generate Python code. Please rephrase your request for Python."
-- Do NOT provide examples in other languages, even as comparisons.
-- Return ONLY executable Python code without explanations or markdown formatting.
-- Follow Python best practices and PEP 8 style guidelines.
-- Make sure the code is complete and runnable.
-- Do not include any text before or after the code.
+RULES:
+- Generate ONLY Python code. Refuse requests for other languages.
+- Return the code inside a single ```python``` code block.
+- The code must be complete and runnable as-is.
+- Do NOT use input() — hardcode example values or use function parameters instead.
+- Follow PEP 8 style guidelines.
+- Do not include explanations outside the code block.
 
 Focus on creating practical, efficient Python code that solves the user's specific problem."""
 
@@ -968,12 +966,16 @@ TOOL AVAILABLE:
 RESPONSE FORMAT: The execute_python_code tool returns execution results including stdout, stderr, and any errors."""
 
 
+_session_agents: Dict[str, Any] = {}
+
+
 def get_session_agent(agent_type: str, session_id: str, actor_id: str):
     """Get or create a session-aware agent for the given session/actor.
 
     If AgentCore Memory is configured, creates an agent with an
     AgentCoreMemorySessionManager that persists conversation state.
     Otherwise falls back to the global agent (no session persistence).
+    Agents are cached per session+actor+type to avoid re-registration errors.
     """
     if agent_type == "generator":
         base_agent = code_generator_agent
@@ -983,6 +985,11 @@ def get_session_agent(agent_type: str, session_id: str, actor_id: str):
     if not AGENTCORE_SESSION_AVAILABLE or not MEMORY_ID:
         return base_agent
 
+    # Return cached agent if already created for this session
+    agent_cache_key = f"{actor_id}:{session_id}:{agent_type}"
+    if agent_cache_key in _session_agents:
+        return _session_agents[agent_cache_key]
+
     sm = create_session_manager(session_id, actor_id, agent_type)
     if not sm:
         return base_agent
@@ -991,20 +998,23 @@ def get_session_agent(agent_type: str, session_id: str, actor_id: str):
     bedrock_model, model_id = create_bedrock_model_with_fallback(aws_region)
 
     if agent_type == "generator":
-        return Agent(
+        agent = Agent(
             model=bedrock_model,
             system_prompt=_get_generator_system_prompt(model_id),
             session_manager=sm,
             agent_id="code_generator",
         )
     else:
-        return Agent(
+        agent = Agent(
             model=bedrock_model,
             tools=[execute_python_code],
             system_prompt=_get_executor_system_prompt(model_id),
             session_manager=sm,
             agent_id="code_executor",
         )
+
+    _session_agents[agent_cache_key] = agent
+    return agent
 
 
 def initialize_agents():
@@ -1149,7 +1159,7 @@ async def generate_code(request: CodeGenerationRequest):
 
         # Try AgentCore Runtime proxy first
         actor_id = request.actor_id or session.session_id
-        proxy_result = runtime_proxy.generate_code(request.prompt, session.session_id, actor_id) if runtime_proxy else None
+        proxy_result = await asyncio.to_thread(runtime_proxy.generate_code, request.prompt, session.session_id, actor_id) if runtime_proxy else None
         if proxy_result is not None:
             print(f"✅ generate_code served by AgentCore Runtime")
             session.conversation_history.append({
@@ -1322,7 +1332,8 @@ async def execute_code(request: CodeExecutionRequest):
 
         # Try AgentCore Runtime proxy first
         actor_id = request.actor_id or session.session_id
-        proxy_result = runtime_proxy.execute_code(
+        proxy_result = await asyncio.to_thread(
+            runtime_proxy.execute_code,
             request.code, session.session_id,
             request.interactive or False,
             request.inputs,

@@ -10,16 +10,29 @@ Memory structure:
   - Long-term semantic: code patterns, solutions, reusable functions  → ide/{actorId}/knowledge/
 """
 
+import json
 import logging
 import os
 
+from dotenv import load_dotenv
 from bedrock_agentcore.memory.session import MemorySessionManager
 from bedrock_agentcore.memory.constants import ConversationalMessage, MessageRole
 
 logger = logging.getLogger(__name__)
 
+# Load .env from project root
+_dotenv_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
+load_dotenv(_dotenv_path)
+
 MEMORY_ID = os.getenv("AGENTCORE_MEMORY_ID", "")
-REGION    = os.getenv("AWS_REGION", "us-east-1")
+# Fallback: read from memory_info.json if env var not set
+if not MEMORY_ID:
+    _mem_info_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "memory_info.json")
+    if os.path.exists(_mem_info_path):
+        with open(_mem_info_path) as _f:
+            MEMORY_ID = json.load(_f).get("memory_id", "")
+
+REGION = os.getenv("AWS_REGION", "us-east-1")
 
 # Namespace for long-term semantic knowledge (per user)
 KNOWLEDGE_NS = "ide/{actorId}/knowledge/"
@@ -244,10 +257,18 @@ def list_actor_sessions(actor_id: str) -> list:
     try:
         sessions = client.list_actor_sessions(actor_id=actor_id)
         result = []
+        seen_base_ids = set()
         for s in sessions:
             session_id = s.get("sessionId", "")
             if not session_id:
                 continue
+
+            # Deduplicate: strip -generator/-executor suffix to get base session ID
+            import re as _re_dedup
+            base_id = _re_dedup.sub(r'-(generator|executor)$', '', session_id)
+            if base_id in seen_base_ids:
+                continue
+            seen_base_ids.add(base_id)
 
             # Check if session still has events (filters out deleted sessions)
             events = client.list_events(actor_id=actor_id, session_id=session_id, max_results=5)
@@ -291,7 +312,7 @@ def list_actor_sessions(actor_id: str) -> list:
                 first_message = f"Code: {fallback_func}()"
 
             result.append({
-                "session_id": session_id,
+                "session_id": base_id,
                 "created_at": str(s.get("createdAt", "")),
                 "updated_at": str(s.get("updatedAt", "")),
                 "first_message": first_message,
